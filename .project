@@ -3,7 +3,6 @@
 	<name>Smart-PC-Fan-Controller</name>
 	<comment></comment>
 	<projects>
-		<project>freertos_kernel</project>
 	</projects>
 	<buildSpec>
 		<buildCommand>
