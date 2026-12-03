@@ -1,9 +1,9 @@
 #include "FanController.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
-
-#include "../platform/LaunchPad.hpp"
 
 namespace fan {
 namespace {
@@ -23,7 +23,7 @@ unsigned dutyForTemperature(float celsius)
         static_cast<unsigned>(fraction * (maximumDuty - minimumDuty) + 0.5f);
 }
 
-void reportToConsole(const Telemetry& telemetry)
+void reportToConsole(lab6::serial& console, const Telemetry& telemetry)
 {
     char temperature[16] = "sensor fault";
     if (telemetry.temperature.valid) {
@@ -34,14 +34,18 @@ void reportToConsole(const Telemetry& telemetry)
     }
 
     char line[64];
-    std::snprintf(line, sizeof line, "Temp: %s    PWM: %u%%    RPM: %lu\r\n",
-                  temperature, telemetry.duty, static_cast<unsigned long>(telemetry.rpm));
-    board::writeConsole(line);
+    const int length = std::snprintf(line, sizeof line, "Temp: %s    PWM: %u%%    RPM: %lu\r\n",
+                                     temperature, telemetry.duty,
+                                     static_cast<unsigned long>(telemetry.rpm));
+    if (length > 0) {
+        const auto size = std::min(static_cast<std::size_t>(length), sizeof line - 1);
+        console.write({reinterpret_cast<const std::uint8_t*>(line), size});
+    }
 }
 }  // namespace
 
-FanController::FanController(PcFan& fan, std::uint32_t nowMs)
-    : fan_(fan), startedAtMs_(nowMs), lastReportMs_(nowMs), lastPulseCount_(fan.pulseCount())
+FanController::FanController(PcFan& fan, lab6::serial& console, std::uint32_t nowMs)
+    : fan_(fan), console_(console), startedAtMs_(nowMs), lastReportMs_(nowMs), lastPulseCount_(fan.pulseCount())
 {
 }
 
@@ -59,7 +63,7 @@ Telemetry FanController::update(Temperature reading, std::uint32_t nowMs)
         telemetry_.rpm = PcFan::rpm(pulseCount - lastPulseCount_, elapsedMs);
         lastPulseCount_ = pulseCount;
         lastReportMs_ = nowMs;
-        reportToConsole(telemetry_);
+        reportToConsole(console_, telemetry_);
     }
     return telemetry_;
 }

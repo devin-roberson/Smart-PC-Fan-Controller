@@ -1,61 +1,36 @@
+# Builds this CCS project from the command line with CCS's headless builder,
+# using the same .cproject settings as the IDE, and optionally flashes the
+# LaunchPad through the XDS110 with DSLite.
+#
+#   powershell.exe -ExecutionPolicy RemoteSigned -File .\Build-Firmware.ps1 [-Flash]
 param(
-    [switch]$FreeRTOS,
-    [string]$CourseRoot = 'E:/Github/school/cmpe146-2026-MSP-EXP432P401R',
-    [string]$SdkRoot = 'C:/ti/simplelink_msp432p4_sdk_3_40_01_02',
-    [string]$ToolchainBin = 'C:/ti/arm-gnu-toolchain-15.3.rel1-mingw-w64-x86_64-arm-none-eabi/bin'
+    [switch]$Flash,
+    [string]$CcsRoot = 'C:/ti/ccs2101/ccs',
+    [string]$Workspace = (Join-Path $env:TEMP 'smart-pc-fan-controller/ccs-workspace')
 )
 
 $ErrorActionPreference = 'Stop'
-$mode = if ($FreeRTOS) { 'freertos' } else { 'polling' }
-$buildDirectory = Join-Path $env:TEMP "smart-pc-fan-controller/$mode"
-New-Item -ItemType Directory -Force -Path $buildDirectory | Out-Null
-$gcc = Join-Path $ToolchainBin 'arm-none-eabi-gcc.exe'
-$gxx = Join-Path $ToolchainBin 'arm-none-eabi-g++.exe'
-$sdk = "$SdkRoot/source"
-$deviceRoot = "$sdk/ti/devices/msp432p4xx"
-$common = @(
-    '-mcpu=cortex-m4', '-mthumb', '-mfpu=fpv4-sp-d16', '-mfloat-abi=hard',
-    '-Og', '-g3', '-ffunction-sections', '-fdata-sections', '-D__MSP432P401R__',
-    "-I$sdk", "-I$deviceRoot/inc", "-I$sdk/third_party/CMSIS/Include", "-I$CourseRoot"
-)
-$cSources = @(
-    "$deviceRoot/startup_system_files/gcc/startup_msp432p401r_gcc.c",
-    "$deviceRoot/startup_system_files/system_msp432p401r.c"
-)
-$cppSources = @(
-    "$PSScriptRoot/main.cpp",
-    "$PSScriptRoot/app/FanController.cpp",
-    "$PSScriptRoot/drivers/PcFan.cpp",
-    "$PSScriptRoot/drivers/Thermistor.cpp",
-    "$PSScriptRoot/platform/LaunchPad.cpp"
-)
-if ($FreeRTOS) {
-    $kernel = "$CourseRoot/freertos_kernel/FreeRTOS/Source"
-    $port = "$kernel/portable/GCC/ARM_CM4F"
-    $common += @('-DFAN_USE_FREERTOS', "-I$PSScriptRoot/rtos", "-I$kernel/include", "-I$port")
-    $cSources += @(
-        "$kernel/tasks.c", "$kernel/list.c", "$kernel/queue.c", "$kernel/timers.c",
-        "$port/port.c", "$kernel/portable/MemMang/heap_4.c"
-    )
-    $cppSources += @(
-        "$PSScriptRoot/rtos/Tasks.cpp",
-        "$PSScriptRoot/app/Display.cpp",
-        "$PSScriptRoot/drivers/Ssd1306.cpp"
-    )
-}
+$project = 'Smart-PC-Fan-Controller'
+$cli = Join-Path $CcsRoot 'eclipse/ccs-server-cli.bat'
+$dslite = Join-Path $CcsRoot 'ccs_base/DebugServer/bin/DSLite.exe'
+New-Item -ItemType Directory -Force -Path $Workspace | Out-Null
 
-$objectFiles = foreach ($source in $cSources + $cppSources) {
-    $objectFile = Join-Path $buildDirectory ((Split-Path -Leaf $source) + '.o')
-    if ($source.EndsWith('.cpp')) {
-        & $gxx @common -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fno-threadsafe-statics -c $source -o $objectFile
-    } else {
-        & $gcc @common -c $source -o $objectFile
-    }
-    if ($LASTEXITCODE -ne 0) { throw "Compilation failed for $source" }
-    $objectFile
-}
+# Quote the -ccs.* flags: unquoted, PowerShell splits them at the dot.
+# Importing also pulls in the referenced ../freertos_kernel project.
+& $cli -noSplash -workspace $Workspace -application com.ti.ccs.apps.importProject `
+    '-ccs.location' $PSScriptRoot '-ccs.autoImportReferencedProjects' 'true' | Out-Null
 
-$elf = Join-Path $buildDirectory 'fan-controller.elf'
-& $gxx @common '--specs=nano.specs' '--specs=nosys.specs' '-Wl,--gc-sections' -T "$deviceRoot/linker_files/gcc/msp432p401r.lds" @objectFiles -lm -o $elf
-if ($LASTEXITCODE -ne 0) { throw 'Firmware link failed.' }
-Write-Output $elf
+$log = & $cli -noSplash -workspace $Workspace -application com.ti.ccs.apps.buildProject `
+    '-ccs.projects' $project '-ccs.configuration' 'Debug' 2>&1
+$log | Select-String -Pattern ': error|: warning|Problem summary|headless build complete' |
+    Where-Object { $_ -notmatch 'msp432p401r_classic.h' } | ForEach-Object { $_.Line }
+if (-not ($log -match '0 out of 1 projects have errors')) { throw 'CCS build failed.' }
+
+$firmware = Join-Path $PSScriptRoot "Debug/$project.out"
+Write-Output $firmware
+
+if ($Flash) {
+    & $dslite flash -c (Join-Path $PSScriptRoot 'targetConfigs/MSP432P401R.ccxml') -e -f -v $firmware
+    if ($LASTEXITCODE -ne 0) { throw 'Flashing failed.' }
+    Write-Output 'Flashed. Press the LaunchPad reset button (or power-cycle) to start.'
+}
