@@ -1,5 +1,8 @@
 #include "Tasks.hpp"
 
+#include <cstddef>
+#include <cstdint>
+
 #include <FreeRTOS.h>
 #include <queue.h>
 #include <task.h>
@@ -7,7 +10,6 @@
 
 #include "../app/Display.hpp"
 #include "../app/FanController.hpp"
-#include "../platform/LaunchPad.hpp"
 
 namespace {
 static_assert(configTICK_RATE_HZ == 1000U, "Application timestamps use milliseconds.");
@@ -15,31 +17,40 @@ static_assert(configTICK_RATE_HZ == 1000U, "Application timestamps use milliseco
 constexpr auto temperatureTimeoutMs = 2U * fan::temperatureIntervalMs;
 constexpr auto buttonPollMs = 20U;
 constexpr auto heartbeatHalfPeriodMs = 500U;
-constexpr UBaseType_t controlPriority = 2;
-constexpr UBaseType_t displayPriority = 1;
+constexpr UBaseType_t controlPriority = tskIDLE_PRIORITY + 2;
+constexpr UBaseType_t displayPriority = tskIDLE_PRIORITY + 1;
+
+// Stack depths in words. snprintf in FanControl and Display needs the most.
+constexpr configSTACK_DEPTH_TYPE temperatureStackWords = 384;
+constexpr configSTACK_DEPTH_TYPE fanControlStackWords = 512;
+constexpr configSTACK_DEPTH_TYPE displayStackWords = 512;
 
 struct TaskContext {
     QueueHandle_t temperatures;
     QueueHandle_t telemetry;
-    fan::Thermistor& thermistor;
-    fan::PcFan& pcFan;
+    fan::Devices devices;
 };
 
+// Temperature: samples the thermistor every 200 ms and sends the newest
+// reading to FanControl.
 void temperatureTask(void* parameter)
 {
     auto& context = *static_cast<TaskContext*>(parameter);
     auto lastWake = xTaskGetTickCount();
     while (true) {
-        const auto reading = context.thermistor.read();
+        const auto reading = context.devices.thermistor.read();
         xQueueOverwrite(context.temperatures, &reading);
         vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(fan::temperatureIntervalMs));
     }
 }
 
+// FanControl: turns each reading into a fan duty cycle, measures RPM, and
+// sends telemetry to Display.
 void fanControlTask(void* parameter)
 {
     auto& context = *static_cast<TaskContext*>(parameter);
-    fan::FanController controller(context.pcFan, xTaskGetTickCount());
+    fan::FanController controller(context.devices.pcFan, context.devices.console,
+                                  xTaskGetTickCount());
     while (true) {
         // If the queue times out, the default reading requests full speed.
         fan::Temperature reading{};
@@ -49,16 +60,11 @@ void fanControlTask(void* parameter)
     }
 }
 
+// Display: debounces S1 and draws the selected OLED screen.
 void displayTask(void* parameter)
 {
     auto& context = *static_cast<TaskContext*>(parameter);
-    board::UserButton button;
-    static board::OledI2c bus;
-    static fan::Ssd1306 oled(bus);  // Keep the framebuffer out of the task stack.
-    button.configure({lab1::pin_resistor::pull_up});
-    bus.configure({400000});
-
-    fan::Display display(oled, button);
+    fan::Display display(context.devices.oled, context.devices.screenButton);
     fan::Telemetry telemetry{};
     auto lastWake = xTaskGetTickCount();
     while (true) {
@@ -69,35 +75,47 @@ void displayTask(void* parameter)
     }
 }
 
-void toggleHeartbeat(TimerHandle_t)
+void toggleHeartbeat(TimerHandle_t timer)
 {
-    board::toggleHeartbeat();
+    auto& led = *static_cast<lab1::output_pin*>(pvTimerGetTimerID(timer));
+    led.level(!led.level());
+}
+
+void writeConsole(lab6::serial& console, const char* text)
+{
+    std::size_t length = 0;
+    while (text[length] != '\0') {
+        ++length;
+    }
+    console.write({reinterpret_cast<const std::uint8_t*>(text), length});
 }
 }  // namespace
 
 namespace fan {
-void startTasks(Thermistor& thermistor, PcFan& pcFan)
+void startTasks(const Devices& devices)
 {
     // One slot per queue so each consumer gets the latest reading.
     static TaskContext context{
         xQueueCreate(1, sizeof(Temperature)),
         xQueueCreate(1, sizeof(Telemetry)),
-        thermistor,
-        pcFan,
+        devices,
     };
-    const auto heartbeat = xTimerCreate(
-        "Heartbeat", pdMS_TO_TICKS(heartbeatHalfPeriodMs), pdTRUE, nullptr, toggleHeartbeat);
+    const auto heartbeat = xTimerCreate("Heartbeat", pdMS_TO_TICKS(heartbeatHalfPeriodMs),
+                                        pdTRUE, &devices.heartbeatLed, toggleHeartbeat);
 
     if (context.temperatures && context.telemetry && heartbeat &&
-        xTaskCreate(temperatureTask, "Temperature", 256, &context, controlPriority, nullptr) == pdPASS &&
-        xTaskCreate(fanControlTask, "FanControl", 512, &context, controlPriority, nullptr) == pdPASS &&
-        xTaskCreate(displayTask, "Display", 512, &context, displayPriority, nullptr) == pdPASS &&
+        xTaskCreate(temperatureTask, "Temperature", temperatureStackWords, &context,
+                    controlPriority, nullptr) == pdPASS &&
+        xTaskCreate(fanControlTask, "FanControl", fanControlStackWords, &context,
+                    controlPriority, nullptr) == pdPASS &&
+        xTaskCreate(displayTask, "Display", displayStackWords, &context,
+                    displayPriority, nullptr) == pdPASS &&
         xTimerStart(heartbeat, 0) == pdPASS) {
         vTaskStartScheduler();
     }
 
-    pcFan.setDuty(maximumDuty);
-    board::writeConsole("FreeRTOS startup failed\r\n");
+    devices.pcFan.setDuty(maximumDuty);
+    writeConsole(devices.console, "FreeRTOS startup failed\r\n");
     for (;;) {
     }
 }

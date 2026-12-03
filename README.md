@@ -55,7 +55,7 @@ Use a 3.3 V-compatible 128×64 SSD1306 I²C breakout, such as Adafruit #326. Thi
 | SDA | `P6.4` (J1 pin 10) |
 | SCL | `P6.5` (J1 pin 9) |
 
-Build with `-FreeRTOS` for the display and button. Onboard **S1** (`P1.1`) toggles between **Status** (temperature, PWM, and RPM) and **Fan Curve** (30 °C at 30% and 35 °C at 100%). S1 uses the internal pull-up and needs no external wiring. The display driver tries I²C addresses `0x3D` and `0x3C`.
+Onboard **S1** (`P1.1`) toggles between **Status** (temperature, PWM, and RPM) and **Fan Curve** (30 °C at 30% and 35 °C at 100%). S1 uses the internal pull-up and needs no external wiring. The display driver tries I²C addresses `0x3D` and `0x3C`.
 
 ### Onboard connections
 
@@ -65,12 +65,25 @@ The USB console uses the LaunchPad's built-in XDS110 serial connection on `P1.2`
 
 | Part | What it does | Rubric requirement |
 | --- | --- | --- |
-| `main.cpp` | Initializes the LaunchPad and starts the selected build. | **Code organization (5 points)**. Separates the entry point from the application, drivers, and tasks. |
-| `rtos/Tasks.cpp` | `Temperature` samples every 200 ms and sends the latest reading to `FanControl` through a FreeRTOS queue. `FanControl` applies PWM and sends telemetry through a second queue to `Display`. A FreeRTOS software timer toggles the LaunchPad red LED every 500 ms for the heartbeat. | **Concurrency (10 points)**. Three meaningful tasks, two FreeRTOS queues, and the required heartbeat. Build with `-FreeRTOS` for the graded demo. |
-| `app/FanController.cpp` | Translates thermistor readings into fan PWM and reports measured RPM. Commands full speed during startup and on a sensor fault. | **External input and output (15 points)**. The external thermistor changes the speed of the external fan in real time. |
+| `main.cpp` | Constructs every driver with its pins and starts the tasks. | **Code organization (5 points)**. Separates the entry point from the application, drivers, and tasks. |
+| `rtos/Tasks.cpp` | `Temperature` samples every 200 ms and sends the latest reading to `FanControl` through a FreeRTOS queue. `FanControl` applies PWM and sends telemetry through a second queue to `Display`. A FreeRTOS software timer toggles the LaunchPad red LED every 500 ms for the heartbeat. | **Concurrency (10 points)**. Three meaningful tasks, two FreeRTOS queues, and the required heartbeat. |
+| `app/FanController.cpp` | Translates thermistor readings into fan PWM, reports measured RPM over the serial console, and commands full speed during startup and on a sensor fault. | **External input and output (15 points)**. The external thermistor changes the speed of the external fan in real time. |
 | `app/Display.cpp` | Debounces onboard S1 and toggles the OLED between Status and Fan Curve. | **External input and output (15 points)**. The OLED makes the thermistor response visible on the Status screen. S1 is an onboard UI control. The thermistor fulfills the external input requirement. |
-| `drivers/` | Implements the thermistor, four-wire fan, and SSD1306 drivers through the class ADC, PWM, GPIO interrupt, and I²C interfaces. | **Portable drivers (10 points)**. The rubric requires at least two drivers without MCU register access, including at least one for an external device. |
-| `platform/LaunchPad.cpp` | Owns MSP432 registers, pin configuration, interrupts, and the USB serial connection. | **Portable drivers (10 points)** and **code organization (5 points)**. Keeps hardware-specific code in the board adapter. |
+| `drivers/` | Thermistor (`lab5::adc16_stream`), four-wire fan (`lab2::pwm` + `lab1::edge_triggered_interrupt`), SSD1306 OLED (`lab4::i2c`), and `InvertedPwm` for the NPN stage. No register access. | **Portable drivers (10 points)**. At least two drivers without MCU register access, including at least one for an external device. |
+| `platform/` | The MSP432 drivers from the labs, implementing the `../hal` interfaces. See the table below. | **Code organization (5 points)**. Keeps all register and DriverLib access out of the portable drivers. |
+| `rtos/FreeRTOSHooks.cpp`, `platform/runtime.cpp` | Hooks the shared `freertos_kernel` library needs, and the C++ runtime stubs the newlib-only link needs (as in Lab 5). | — |
+
+### Lab drivers used
+
+| File | From | Used for |
+| --- | --- | --- |
+| `platform/msp432_timer_a_pwm.cpp` | Lab 2 Timer_A PWM, generalized from TA2 to any timer/channel/pin | 25 kHz fan PWM on TA0.1 / `P2.4` |
+| `platform/msp432_gpio.cpp` `output_pin` | Lab 3 register-level `gpio_output` | Heartbeat LED on `P1.0` |
+| `platform/msp432_gpio.cpp` `input_pin` | Lab 5 `msp432_input_pin` | S1 on `P1.1` |
+| `platform/msp432_gpio.cpp` `edge_interrupt` | New, `lab1::edge_triggered_interrupt` | Fan tach on `P6.7` |
+| `platform/msp432_i2c.cpp` | Lab 4 `msp432_i2c`, generalized to eUSCI_B0-B2, with a programmed bit rate and bounded waits | OLED on eUSCI_B1 (`P6.4`/`P6.5`), 400 kHz |
+| `platform/msp432_adc.cpp` | Lab 5 ADC14 + DMA driver, generalized to any input and the AVCC reference | Thermistor on `P5.5` / A0 |
+| `platform/msp432_serial.cpp` | Lab 5 `msp432_serial_driver`, generalized to eUSCI_A0 and A2 | Console on the XDS110 USB COM port at 9600 baud |
 
 ### Demo and presentation evidence
 
@@ -78,15 +91,23 @@ The USB console uses the LaunchPad's built-in XDS110 serial connection on `P1.2`
 - **Presentation report.** Use the exact task names above on the task slide. Show both queues on the communication slide and the portable drivers on the driver slide. The wiring tables can inform the wiring diagram and parts list.
 - **Logic-analyzer capture (4 slide points).** Capture and explain an OLED I²C update or the PWM and tach signals between the LaunchPad and the fan.
 
-## Build
+## Build and flash
 
-Run from the repo in Windows PowerShell. The first command builds the polling firmware. The second builds the FreeRTOS starter.
+This folder is a Code Composer Studio project, like the labs. It references the shared `../freertos_kernel` project and the `../hal` interfaces, so keep it inside the course repo folder.
+
+### In CCS
+
+1. Open `cmpe146_msp_exp432p401r.theia-workspace` from the course repo. `Smart-PC-Fan-Controller` appears next to the labs. If it does not, use **File > Import Projects** and select this folder.
+2. Build the project. CCS builds `freertos_kernel` first if needed.
+3. Click **Debug** to flash over the XDS110, then run. For the standalone demo, stop debugging and press the LaunchPad reset button or power-cycle the board.
+
+### From the command line
 
 ```powershell
-powershell.exe -ExecutionPolicy RemoteSigned -File .\Build-Firmware.ps1
-powershell.exe -ExecutionPolicy RemoteSigned -File .\Build-Firmware.ps1 -FreeRTOS
+powershell.exe -ExecutionPolicy RemoteSigned -File .\Build-Firmware.ps1          # build only
+powershell.exe -ExecutionPolicy RemoteSigned -File .\Build-Firmware.ps1 -Flash   # build and flash
 ```
 
-The script prints the output ELF path. It uses Arm GNU Toolchain, the TI SimpleLink MSP432P4 SDK, and the CMPE 146 MSP-EXP432P401R course checkout. Override the local defaults with `-ToolchainBin`, `-SdkRoot`, and `-CourseRoot` on another machine.
+The script runs CCS's headless builder on this project's `.cproject` settings and writes `Debug/Smart-PC-Fan-Controller.out`. With `-Flash` it programs the board with DSLite using `targetConfigs/MSP432P401R.ccxml`. Close any CCS debug session first, because only one program can hold the XDS110. Override `-CcsRoot` if CCS is not in `C:/ti/ccs2101/ccs`.
 
-After flashing either build, use `Monitor-Fan.ps1` on the XDS110 application UART at 9600 baud. The default port is COM3. The current PWM curve goes from 30% at 30 °C to 100% at 35 °C.
+After flashing, run `Monitor-Fan.ps1` to watch the XDS110 application UART at 9600 baud. The default port is COM3. The PWM curve goes from 30% at 30 °C to 100% at 35 °C.

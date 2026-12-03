@@ -1,5 +1,7 @@
 #pragma once
 
+#include <hal/serial.hpp>
+
 #include "../drivers/PcFan.hpp"
 #include "../drivers/Thermistor.hpp"
 
@@ -18,11 +20,12 @@ struct Telemetry {
 
 class FanController {
 public:
-    FanController(PcFan& fan, std::uint32_t nowMs);
+    FanController(PcFan& fan, lab6::serial& console, std::uint32_t nowMs);
     Telemetry update(Temperature reading, std::uint32_t nowMs);
 
 private:
     PcFan& fan_;
+    lab6::serial& console_;
     const std::uint32_t startedAtMs_;
     std::uint32_t lastReportMs_;
     std::uint32_t lastPulseCount_;
